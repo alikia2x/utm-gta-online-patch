@@ -1,0 +1,287 @@
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index eec0f73..ff6e374 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -151,6 +151,9 @@ npt_context_init_dispatch(struct npt_context *ctx)
+    d->id3d11fence_dispatch_overrides = &npt_id3d11fence_overrides;
+    d->id3d12device_dispatch_overrides = &npt_id3d12device_overrides;
+    d->id3d12device2_dispatch_overrides = &npt_id3d12device2_overrides;
++   d->id3d12device4_dispatch_overrides = &npt_id3d12device4_overrides;
++   d->id3d12device8_dispatch_overrides = &npt_id3d12device8_overrides;
++   d->id3d12device10_dispatch_overrides = &npt_id3d12device10_overrides;
+    d->id3d11devicecontext_dispatch_overrides = &npt_query_dc_overrides;
+    d->id3d11devicecontext4_dispatch_overrides = &npt_fence_dc4_overrides;
+    d->id3d12commandqueue_dispatch_overrides =
+diff --git a/src/neptune/npt_overrides.h b/src/neptune/npt_overrides.h
+index 9f2809f..ec9d52a 100644
+--- a/src/neptune/npt_overrides.h
++++ b/src/neptune/npt_overrides.h
+@@ -21,9 +21,13 @@ extern struct npt_dispatch_id3d11device1_overrides npt_id3d11device1_overrides;
+ extern struct npt_dispatch_id3d11device5_overrides npt_id3d11device5_overrides;
+ extern struct npt_dispatch_id3d11fence_overrides npt_id3d11fence_overrides;
+ 
+-/* ID3D12Device: the shared-HANDLE rejections plus the FEATURE_LEVELS blob
+- * repack (npt_overrides_d3d12_device.c). */
++/* ID3D12Device: the shared-HANDLE rejections, FEATURE_LEVELS blob repack,
++ * and non-cross-adapter ROW_MAJOR texture rejection
++ * (npt_overrides_d3d12_device.c). */
+ extern struct npt_dispatch_id3d12device_overrides npt_id3d12device_overrides;
++extern struct npt_dispatch_id3d12device4_overrides npt_id3d12device4_overrides;
++extern struct npt_dispatch_id3d12device8_overrides npt_id3d12device8_overrides;
++extern struct npt_dispatch_id3d12device10_overrides npt_id3d12device10_overrides;
+ 
+ /* Pipeline-state Creates run off the ring thread
+  * (npt_overrides_d3d12_pipeline.c). */
+diff --git a/src/neptune/npt_overrides_d3d12_device.c b/src/neptune/npt_overrides_d3d12_device.c
+index d8fba93..fc6b2e3 100644
+--- a/src/neptune/npt_overrides_d3d12_device.c
++++ b/src/neptune/npt_overrides_d3d12_device.c
+@@ -20,10 +20,12 @@
+  */
+ 
+ #include "npt_common.h"
++#include "npt_com.h"
+ #include "npt_overrides.h"
+ 
+ #include "neptune-protocol/npt_protocol_defs.h"
+ #include "neptune-protocol/npt_protocol_host_id3d12device.h"
++#include "neptune-protocol/npt_protocol_host_id3d12heap.h"
+ 
+ static HRESULT
+ reject_ID3D12Device_CreateSharedHandle(
+@@ -103,13 +105,235 @@ npt_override_ID3D12Device_CheckFeatureSupport(
+    return args->ret;
+ }
+ 
++/* Reject non-buffer ROW_MAJOR resources unless SHARED_CROSS_ADAPTER is set,
++ * per the D3D12 specification.  D3DMetal accepts them anyway, which causes
++ * the signed guest driver's row-major probe to advertise UMA = 1 even though
++ * non-simple textures on CPU-visible heaps cannot be mapped, crashing titles
++ * such as GTA V Enhanced Online under BattlEye.
++ * Set NPT_REJECT_NON_CROSS_ADAPTER_ROW_MAJOR=0 to disable. */
++static bool
++npt_reject_non_cross_adapter_row_major(void)
++{
++   static int cached = -1;
++   if (unlikely(cached < 0)) {
++      const char *env = getenv("NPT_REJECT_NON_CROSS_ADAPTER_ROW_MAJOR");
++      cached = (env && strcmp(env, "0") == 0) ? 0 : 1;
++   }
++   return cached != 0;
++}
++
++static bool
++npt_should_reject_row_major(D3D12_RESOURCE_DIMENSION dim,
++                            D3D12_TEXTURE_LAYOUT layout,
++                            D3D12_HEAP_FLAGS heap_flags)
++{
++   if (!npt_reject_non_cross_adapter_row_major())
++      return false;
++   if (dim == D3D12_RESOURCE_DIMENSION_BUFFER)
++      return false;
++   if (layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
++      return false;
++   if (heap_flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)
++      return false;
++   return true;
++}
++
++static D3D12_HEAP_FLAGS
++npt_query_heap_flags(ID3D12Heap *heap)
++{
++   D3D12_HEAP_DESC hd;
++   memset(&hd, 0, sizeof(hd));
++   if (!heap)
++      return 0;
++   PFN_ID3D12Heap_GetDesc get_desc = NPT_COM_VTBL_FUNC(
++      PFN_ID3D12Heap_GetDesc, npt_com_vtable(heap),
++      NPT_VTBL_ID3D12Heap_GetDesc);
++   if (get_desc)
++      (void)get_desc(heap, &hd);
++   return hd.Flags;
++}
++
++static HRESULT
++npt_override_ID3D12Device_CreateCommittedResource(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device_CreateCommittedResource *args,
++   PFN_ID3D12Device_CreateCommittedResource original)
++{
++   if (args->pDesc &&
++       npt_should_reject_row_major(args->pDesc->Dimension, args->pDesc->Layout,
++                                   args->HeapFlags)) {
++      if (args->ppvResource)
++         *args->ppvResource = NULL;
++      args->ret = NPT_E_INVALIDARG;
++      return args->ret;
++   }
++   args->ret = original(args->_self, args->pHeapProperties, args->HeapFlags,
++                        args->pDesc, args->InitialResourceState,
++                        args->pOptimizedClearValue, args->riidResource,
++                        args->ppvResource);
++   return args->ret;
++}
++
++static HRESULT
++npt_override_ID3D12Device4_CreateCommittedResource1(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device4_CreateCommittedResource1 *args,
++   PFN_ID3D12Device4_CreateCommittedResource1 original)
++{
++   if (args->pDesc &&
++       npt_should_reject_row_major(args->pDesc->Dimension, args->pDesc->Layout,
++                                   args->HeapFlags)) {
++      if (args->ppvResource)
++         *args->ppvResource = NULL;
++      args->ret = NPT_E_INVALIDARG;
++      return args->ret;
++   }
++   args->ret = original(args->_self, args->pHeapProperties, args->HeapFlags,
++                        args->pDesc, args->InitialResourceState,
++                        args->pOptimizedClearValue, args->pProtectedSession,
++                        args->riidResource, args->ppvResource);
++   return args->ret;
++}
++
++static HRESULT
++npt_override_ID3D12Device8_CreateCommittedResource2(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device8_CreateCommittedResource2 *args,
++   PFN_ID3D12Device8_CreateCommittedResource2 original)
++{
++   if (args->pDesc &&
++       npt_should_reject_row_major(args->pDesc->Dimension, args->pDesc->Layout,
++                                   args->HeapFlags)) {
++      if (args->ppvResource)
++         *args->ppvResource = NULL;
++      args->ret = NPT_E_INVALIDARG;
++      return args->ret;
++   }
++   args->ret = original(args->_self, args->pHeapProperties, args->HeapFlags,
++                        args->pDesc, args->InitialResourceState,
++                        args->pOptimizedClearValue, args->pProtectedSession,
++                        args->riidResource, args->ppvResource);
++   return args->ret;
++}
++
++static HRESULT
++npt_override_ID3D12Device10_CreateCommittedResource3(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device10_CreateCommittedResource3 *args,
++   PFN_ID3D12Device10_CreateCommittedResource3 original)
++{
++   if (args->pDesc &&
++       npt_should_reject_row_major(args->pDesc->Dimension, args->pDesc->Layout,
++                                   args->HeapFlags)) {
++      if (args->ppvResource)
++         *args->ppvResource = NULL;
++      args->ret = NPT_E_INVALIDARG;
++      return args->ret;
++   }
++   args->ret = original(args->_self, args->pHeapProperties, args->HeapFlags,
++                        args->pDesc, args->InitialLayout,
++                        args->pOptimizedClearValue, args->pProtectedSession,
++                        args->NumCastableFormats, args->pCastableFormats,
++                        args->riidResource, args->ppvResource);
++   return args->ret;
++}
++
++static HRESULT
++npt_override_ID3D12Device_CreatePlacedResource(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device_CreatePlacedResource *args,
++   PFN_ID3D12Device_CreatePlacedResource original)
++{
++   if (args->pDesc &&
++       args->pDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
++       args->pDesc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR &&
++       npt_should_reject_row_major(args->pDesc->Dimension, args->pDesc->Layout,
++                                   npt_query_heap_flags(args->pHeap))) {
++      if (args->ppvResource)
++         *args->ppvResource = NULL;
++      args->ret = NPT_E_INVALIDARG;
++      return args->ret;
++   }
++   args->ret = original(args->_self, args->pHeap, args->HeapOffset,
++                        args->pDesc, args->InitialState,
++                        args->pOptimizedClearValue, args->riid,
++                        args->ppvResource);
++   return args->ret;
++}
++
++static HRESULT
++npt_override_ID3D12Device8_CreatePlacedResource1(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device8_CreatePlacedResource1 *args,
++   PFN_ID3D12Device8_CreatePlacedResource1 original)
++{
++   if (args->pDesc &&
++       args->pDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
++       args->pDesc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR &&
++       npt_should_reject_row_major(args->pDesc->Dimension, args->pDesc->Layout,
++                                   npt_query_heap_flags(args->pHeap))) {
++      if (args->ppvResource)
++         *args->ppvResource = NULL;
++      args->ret = NPT_E_INVALIDARG;
++      return args->ret;
++   }
++   args->ret = original(args->_self, args->pHeap, args->HeapOffset,
++                        args->pDesc, args->InitialState,
++                        args->pOptimizedClearValue, args->riid,
++                        args->ppvResource);
++   return args->ret;
++}
++
++static HRESULT
++npt_override_ID3D12Device10_CreatePlacedResource2(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device10_CreatePlacedResource2 *args,
++   PFN_ID3D12Device10_CreatePlacedResource2 original)
++{
++   if (args->pDesc &&
++       args->pDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
++       args->pDesc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR &&
++       npt_should_reject_row_major(args->pDesc->Dimension, args->pDesc->Layout,
++                                   npt_query_heap_flags(args->pHeap))) {
++      if (args->ppvResource)
++         *args->ppvResource = NULL;
++      args->ret = NPT_E_INVALIDARG;
++      return args->ret;
++   }
++   args->ret = original(args->_self, args->pHeap, args->HeapOffset,
++                        args->pDesc, args->InitialLayout,
++                        args->pOptimizedClearValue, args->NumCastableFormats,
++                        args->pCastableFormats, args->riid,
++                        args->ppvResource);
++   return args->ret;
++}
++
+ struct npt_dispatch_id3d12device_overrides npt_id3d12device_overrides = {
+    .CreateSharedHandle = reject_ID3D12Device_CreateSharedHandle,
+    .OpenSharedHandle = reject_ID3D12Device_OpenSharedHandle,
+    .OpenSharedHandleByName = reject_ID3D12Device_OpenSharedHandleByName,
+    .CheckFeatureSupport = npt_override_ID3D12Device_CheckFeatureSupport,
++   .CreateCommittedResource = npt_override_ID3D12Device_CreateCommittedResource,
++   .CreatePlacedResource = npt_override_ID3D12Device_CreatePlacedResource,
+    .CreateGraphicsPipelineState =
+       npt_override_ID3D12Device_CreateGraphicsPipelineState,
+    .CreateComputePipelineState =
+       npt_override_ID3D12Device_CreateComputePipelineState,
+ };
++
++struct npt_dispatch_id3d12device4_overrides npt_id3d12device4_overrides = {
++   .CreateCommittedResource1 =
++      npt_override_ID3D12Device4_CreateCommittedResource1,
++};
++
++struct npt_dispatch_id3d12device8_overrides npt_id3d12device8_overrides = {
++   .CreateCommittedResource2 =
++      npt_override_ID3D12Device8_CreateCommittedResource2,
++   .CreatePlacedResource1 = npt_override_ID3D12Device8_CreatePlacedResource1,
++};
++
++struct npt_dispatch_id3d12device10_overrides npt_id3d12device10_overrides = {
++   .CreateCommittedResource3 =
++      npt_override_ID3D12Device10_CreateCommittedResource3,
++   .CreatePlacedResource2 = npt_override_ID3D12Device10_CreatePlacedResource2,
++};

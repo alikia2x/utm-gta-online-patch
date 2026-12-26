@@ -1,0 +1,6 @@
+# Prebuilt binary is attached in GitHub Releases, not tracked in git
+payload/QEMURenderServer
+
+# Release archives and macOS metadata
+*.zip
+.DS_Store
