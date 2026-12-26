@@ -29,6 +29,12 @@ The patch lives in [`patches/virglrenderer-reject-non-cross-adapter-row-major.pa
 
 The compiled `QEMURenderServer` binary is distributed inside the release archive rather than tracked in this repository. Its SHA-256 checksum is stored in [`payload/QEMURenderServer.sha256`](payload/QEMURenderServer.sha256).
 
+To rebuild `payload/QEMURenderServer` yourself (requires Xcode or Command Line Tools, `meson`, `ninja`, `pkg-config`, `git`, and UTM 5.0.9 installed in `/Applications/UTM.app`):
+
+```zsh
+bash scripts/build-render-server.sh
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
